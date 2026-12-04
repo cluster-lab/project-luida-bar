@@ -3,9 +3,22 @@
 // Reads BONE_MAP and BONE_PARENT from the prepended per-avatar BoneMap header.
 // Syncs the assigned player's humanoid pose to this item's sub-nodes every frame.
 
+// Per-device references. onStart runs only once, on the device that owned the
+// wrapper when it was created. After an owner change or a script reload, this
+// script is evaluated again without onStart, so anything cached only in onStart
+// is lost there (the avatar then keeps its last pose, often upright, while the
+// root still follows the player). These are therefore resolved in onUpdate.
 let boneNodes = [];
 let hipsNode = null;
 let headNode = null;
+let localRefsReady = false;      // set by ensureLocalRefs on this device
+let startedOnThisDevice = false; // true only on the device where onStart ran
+
+const OWNER_RETRY_INTERVAL = 2.0; // seconds between requestOwner retries
+// $.getOwner is a beta API. If it is unavailable (world uploaded without beta
+// features), the owner check is skipped and only the refs fix applies.
+let ownerApiAvailable = true;
+let lastLoggedOwnerId; // undefined until the first check on this device
 
 // Rest transform of the hips' parent node relative to the item root, baked by
 // VrmWrapperBuilder. Older bone-map headers don't define these — fall back to
@@ -15,12 +28,9 @@ const HIPS_PARENT_REST_ROT = typeof AVATAR_HIPS_PARENT_REST_ROT !== "undefined"
 const HIPS_PARENT_REST_POS = typeof AVATAR_HIPS_PARENT_REST_POS !== "undefined"
   ? AVATAR_HIPS_PARENT_REST_POS : new Vector3(0, 0, 0);
 
-$.onStart(() => {
-  $.state.player = null;
-  $.state.needsScale = false;
-  $.state.scaled = false;
-  $.state.poseWaitTime = 0;
-  $.state.warnedNoPose = false;
+function ensureLocalRefs() {
+  if (localRefsReady) return;
+  localRefsReady = true;
 
   // Cache bone sub-node references using the baked-in BONE_MAP.
   // rest/restParent are the avatar's rest-pose rotations baked by
@@ -28,6 +38,8 @@ $.onStart(() => {
   // (VRM0-normalized behavior).
   const identityRot = new Quaternion(0, 0, 0, 1);
   boneNodes = [];
+  hipsNode = null;
+  headNode = null;
   for (let i = 0; i < BONE_MAP.length; i++) {
     const entry = BONE_MAP[i];
     const node = $.subNode(entry.name);
@@ -43,6 +55,60 @@ $.onStart(() => {
     if (entry.bone === HumanoidBone.Hips) hipsNode = node;
     if (entry.bone === HumanoidBone.Head) headNode = node;
   }
+
+  if (!startedOnThisDevice) {
+    $.log("[AvatarSyncClone] Script loaded without onStart (owner change or reload); bones re-resolved: " + boneNodes.length);
+  }
+}
+
+// Keep the wrapper owned by its player. requestOwner can fail, and the owner
+// can move later; the pose is read with the least delay on the player's own
+// device, so ask again.
+function keepOwnedBy(player, deltaTime) {
+  if (!ownerApiAvailable) return;
+  let owner;
+  try {
+    owner = $.getOwner();
+  } catch (e) {
+    ownerApiAvailable = false;
+    return;
+  }
+
+  const ownerId = owner ? owner.id : null;
+  if (ownerId !== lastLoggedOwnerId) {
+    if (lastLoggedOwnerId !== undefined) {
+      $.log("[AvatarSyncClone] Owner changed to " + (owner ? owner.userDisplayName : "none") +
+            " (player: " + player.userDisplayName + ")");
+    }
+    lastLoggedOwnerId = ownerId;
+  }
+
+  if (ownerId === player.id) {
+    if ($.state.ownerRetryTimer) $.state.ownerRetryTimer = 0;
+    return;
+  }
+  const retryTimer = ($.state.ownerRetryTimer || 0) + deltaTime;
+  if (retryTimer < OWNER_RETRY_INTERVAL) {
+    $.state.ownerRetryTimer = retryTimer;
+    return;
+  }
+  $.state.ownerRetryTimer = 0;
+  try {
+    $.requestOwner(player);
+  } catch (e) {
+    $.log("[AvatarSyncClone] requestOwner failed: " + e);
+  }
+}
+
+$.onStart(() => {
+  startedOnThisDevice = true;
+
+  $.state.player = null;
+  $.state.needsScale = false;
+  $.state.scaled = false;
+  $.state.poseWaitTime = 0;
+  $.state.warnedNoPose = false;
+  $.state.ownerRetryTimer = 0;
 });
 
 // --- Receive messages from AvatarManager ---
@@ -89,8 +155,12 @@ function multiplyQuaternions(q1, q2) {
 
 // --- Per-frame sync ---
 $.onUpdate((deltaTime) => {
+  ensureLocalRefs();
+
   const player = $.state.player;
   if (!player || !player.exists()) return;
+
+  keepOwnedBy(player, deltaTime);
 
   // Diagnostic: if pose data is still null 3s after the wrapper got its player,
   // log once. Helps surface the rare "AvatarManager timed out and spawned the
